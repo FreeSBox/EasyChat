@@ -25,7 +25,18 @@ function EasyChat.RunOnNextFrame(func)
 	timer.Simple(0, func)
 end
 
+-- instead of pcall so we dont call the error handling
+if file.Exists("includes/modules/metalog.lua", "LUA") then
+	require("metalog")
+end
+
 function EasyChat.Print(is_err, ...)
+	if _G.metalog then
+		local log_fn = isstring(is_err) and metalog.info or (is_err and metalog.error or metalog.info)
+		log_fn("EasyChat", nil, ...)
+		return
+	end
+
 	local args = { ... }
 	local body_color
 
@@ -283,6 +294,22 @@ function EasyChat.IsDirectImageURL(url)
 	end
 
 	return false
+end
+
+local function url_encode(str)
+	return (str:gsub("[^%w%-_%.~]", function(c)
+		return ("%%%02X"):format(c:byte())
+	end))
+end
+
+-- Routes an image through the wsrv.nl proxy so the client's <img> loads it from there instead of
+-- the origin -- the origin cdn never sees client ips. n=-1 keeps every frame of animated gifs.
+function EasyChat.ProxyImageURL(url)
+	if not isstring(url) or url == "" then return url end
+	if url:find("^data:") then return url end -- already inlined (favicons)
+	if url:find("^https?://wsrv%.nl/") then return url end -- already proxied
+
+	return "https://wsrv.nl/?url=" .. url_encode(url) .. "&n=-1"
 end
 
 if SERVER then
@@ -553,8 +580,9 @@ if CLIENT then
 	local EC_LEGACY_TEXT = CreateConVar("easychat_legacy_text", "0", FCVAR_ARCHIVE, "Uses the legacy text output")
 	local _ = CreateConVar("easychat_modern_text_history_limit", "-1", FCVAR_ARCHIVE, "Limits how many messages are shown in the modern chat output")
 	local _ = CreateConVar("easychat_non_qwerty", "0", FCVAR_ARCHIVE, "Lets you tell EasyChat that you keyboard layout is not qwerty")
-	local _ = CreateConVar("easychat_blur_images", "1", FCVAR_ARCHIVE, "Blur images in the chatbox")
 	local _ = CreateConVar("easychat_background_blur", "1", FCVAR_ARCHIVE, "Blurs the background of the chatbox and its windows")
+	-- created here (not in the nsfw_filter module) so it exists before settings.lua reads it
+	local _ = CreateConVar("easychat_nsfw_filter", "1", FCVAR_ARCHIVE, "Detect and hide nsfw/gore images in chat (classified locally in the browser)")
 
 	-- chathud
 	local _ = CreateConVar("easychat_hud_smooth", "1", FCVAR_ARCHIVE, "Enables chat smoothing")
@@ -687,6 +715,7 @@ if CLIENT then
 
 	include("easychat/client/blur_panel.lua")
 	include("easychat/client/settings.lua")
+	include("easychat/client/nsfw_filter.lua")
 	include("easychat/markup.lua")
 
 	local ec_tabs = {}
@@ -1415,13 +1444,12 @@ if CLIENT then
 			local previous_color = EasyChat.GUI.RichText:GetLastColorChange()
 			EasyChat.GUI.RichText:InsertColorChange(LINK_COLOR)
 
-			-- direct images need no resolving; anything else was already resolved before we got here
-			-- (see the chat.AddText override), so by now we know what this url turned out to be
-			local embed
-			if EasyChat.IsDirectImageURL(url) then
+			-- the chat.AddText override already resolved (and classified) every url before we got
+			-- here, so by now we know what this url turned out to be. the direct-image fallback is
+			-- for the rare GlobalAddText call that didn't come through that override.
+			local embed = current_embeds and current_embeds[url]
+			if not embed and EasyChat.IsDirectImageURL(url) then
 				embed = { kind = "image", url = url, page_url = url }
-			elseif current_embeds then
-				embed = current_embeds[url]
 			end
 
 			-- only drop the raw url from the hud when an image is going to take its place -- if the
@@ -1908,6 +1936,7 @@ if CLIENT then
 		EasyChat.ModeCount = 0
 
 		include("easychat/client/settings.lua")
+		include("easychat/client/nsfw_filter.lua")
 		include("easychat/markup.lua")
 
 		ec_convars = {}
@@ -2108,13 +2137,14 @@ if CLIENT then
 				local arg_count = select("#", ...)
 				local args = { ... }
 
-				-- urls we can't figure out on our own and have to ask the server about
+				-- every http(s) url in the message; we resolve it (and classify image embeds)
+				-- before rendering, so the message shows up complete instead of embeds popping in
 				local urls, seen = {}, {}
 				for i = 1, arg_count do
 					local arg = args[i]
 					if isstring(arg) then
 						for _, url in ipairs(EasyChat.ExtractURLs(arg)) do
-							if not seen[url] and url:find("^https?://") and not EasyChat.IsDirectImageURL(url) then
+							if not seen[url] and url:find("^https?://") then
 								seen[url] = true
 								urls[#urls + 1] = url
 							end
@@ -2130,7 +2160,7 @@ if CLIENT then
 					chat.old_EC_AddText(unpack(processed_args))
 				end
 
-				if #urls == 0 or not EasyChat.ResolveURLEmbedAsync then
+				if #urls == 0 then
 					render(nil)
 					return
 				end
@@ -2139,22 +2169,60 @@ if CLIENT then
 				-- embeds instead of them popping in afterwards. EMBED_WAIT_TIME caps how long we
 				-- wait, and only this message waits -- we don't stall the rest of the chat for it.
 				local embeds, waiting, rendered = {}, #urls, false
+				local classifying = 0 -- image classifications still in flight; we always wait for these
+
+				-- register this held message so the hud can show a "still processing" indicator while
+				-- its urls resolve / images classify; cleared the moment it renders
+				EasyChat.ProcessingMessages = EasyChat.ProcessingMessages or {}
+				local proc_token = {}
+				EasyChat.ProcessingMessages[proc_token] = RealTime()
+
 				local function render_once()
 					if rendered then return end
 					rendered = true
+					EasyChat.ProcessingMessages[proc_token] = nil
 					render(embeds)
 				end
 
-				for _, url in ipairs(urls) do
-					EasyChat.ResolveURLEmbedAsync(url, function(embed)
+				local function got_embed(url, embed)
+					local function done()
 						if embed then embeds[url] = embed end
-
 						waiting = waiting - 1
 						if waiting <= 0 then render_once() end
-					end)
+					end
+
+					-- classify image embeds before showing them, flagging nsfw/gore
+					if embed and embed.kind == "image" and EasyChat.ClassifyImage then
+						classifying = classifying + 1
+						EasyChat.ClassifyImage(EasyChat.ProxyImageURL(embed.url), function(flagged)
+							embed.nsfw = flagged
+							classifying = classifying - 1
+							done()
+						end)
+					else
+						done()
+					end
 				end
 
-				timer.Simple(EMBED_WAIT_TIME, render_once)
+				for _, url in ipairs(urls) do
+					if EasyChat.IsDirectImageURL(url) then
+						got_embed(url, { kind = "image", url = url, page_url = url })
+					elseif EasyChat.ResolveURLEmbedAsync then
+						EasyChat.ResolveURLEmbedAsync(url, function(embed) got_embed(url, embed) end)
+					else
+						got_embed(url, nil)
+					end
+				end
+
+				-- EMBED_WAIT_TIME caps how long we wait on url *resolution*, but we never cut off an
+				-- image classification that's already running -- an image always shows up checked, never
+				-- raw. classification is self-bounded, so this still resolves in a timely manner.
+				local function cap_render()
+					if rendered then return end
+					if classifying > 0 then timer.Simple(0.1, cap_render) return end
+					render_once()
+				end
+				timer.Simple(EMBED_WAIT_TIME, cap_render)
 			end
 
 			function chat.GetChatBoxPos()
@@ -3100,6 +3168,56 @@ if CLIENT then
 			end
 		end)
 
+		-- drawn just under the chathud while one or more messages are held (resolving urls / classifying
+		-- images), so the user knows something is happening instead of the message seeming to vanish
+		local PROC_SHOW_DELAY = 0.3 -- don't flash for messages that resolve almost instantly
+		local function draw_processing_indicator()
+			local now = RealTime()
+			local lines = {}
+
+			-- a clipboard image being uploaded
+			if uploading then
+				lines[#lines + 1] = "uploading image..."
+			end
+
+			-- messages held while their urls resolve / images classify
+			local procs = EasyChat.ProcessingMessages
+			if procs then
+				local n = 0
+				for _, started in pairs(procs) do
+					if now - started >= PROC_SHOW_DELAY then n = n + 1 end
+				end
+				if n > 0 then
+					lines[#lines + 1] = n == 1
+						and "1 message is still processing"
+						or (n .. " messages are still processing")
+				end
+			end
+
+			if #lines == 0 then return end
+
+			local a = 230 * (0.6 + 0.4 * math.abs(math.sin(now * 3))) -- gentle pulse so it reads as "working"
+			local col = EasyChat.TextColor or color_white
+			local x = chathud.Pos.X
+
+			surface.SetFont("ECHUDDefault")
+			local _, line_h = surface.GetTextSize("A")
+			local base_y = math.min(chathud.Pos.Y + chathud.Size.H + 2, ScrH() - 2 - line_h * #lines)
+
+			for i, text in ipairs(lines) do
+				local y = base_y + (i - 1) * line_h
+				surface.SetFont("ECHUDShadowDefault")
+				surface.SetTextColor(0, 0, 0, a)
+				surface.SetTextPos(x, y)
+				surface.DrawText(text)
+
+				surface.SetFont("ECHUDDefault")
+				surface.SetTextColor(col.r, col.g, col.b, a)
+				surface.SetTextPos(x, y)
+				surface.DrawText(text)
+			end
+		end
+
 		local old_scrw, old_scrh = 0, 0
 		hook.Add("HUDPaint", TAG, function()
 			local scrw, scrh = ScrW(), ScrH()
@@ -3120,6 +3238,7 @@ if CLIENT then
 
 			if EC_HUD_CUSTOM:GetBool() and should_draw then
 				chathud:Draw()
+				draw_processing_indicator()
 			end
 		end)
 
