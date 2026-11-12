@@ -255,7 +255,7 @@ function EasyChat.ExtractURLs(str)
 	while offset <= #str do
 		local best_start, best_end
 		for _, pattern in ipairs(EasyChat.URLPatterns) do
-			local s, e = str:find(pattern, offset, false)
+			local s, e = string.find(str, pattern, offset, false)
 			if s and (not best_start or s < best_start) then
 				best_start, best_end = s, e
 			end
@@ -263,7 +263,7 @@ function EasyChat.ExtractURLs(str)
 
 		if not best_start then break end
 
-		urls[#urls + 1] = str:sub(best_start, best_end)
+		urls[#urls + 1] = string.sub(str, best_start, best_end)
 		offset = best_end + 1
 	end
 
@@ -2145,7 +2145,7 @@ if CLIENT then
 					local arg = args[i]
 					if isstring(arg) then
 						for _, url in ipairs(EasyChat.ExtractURLs(arg)) do
-							if not seen[url] and url:find("^https?://") then
+							if not seen[url] and string.find(url, "^https?://") then
 								seen[url] = true
 								urls[#urls + 1] = url
 							end
