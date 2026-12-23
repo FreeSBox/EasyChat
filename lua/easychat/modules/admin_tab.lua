@@ -1,10 +1,23 @@
 local EASYCHAT_ADMIN = "EASY_CHAT_MODULE_ADMIN"
 
+if CAMI then
+	CAMI.RegisterPrivilege{
+		Name = "ec_admin",
+		MinAccess = "admin"
+	}
+end
+local function IsECAdmin(ply)
+	if CAMI then
+		return CAMI.PlayerHasAccess(ply,"ec_admin")
+	else
+		return ply:IsAdmin()
+	end
+end
 if SERVER then
 	util.AddNetworkString(EASYCHAT_ADMIN)
 
 	net.Receive(EASYCHAT_ADMIN, function(_, ply)
-		if not ply:IsAdmin() then return end
+		if not IsECAdmin(ply) then return end
 
 		local msg = net.ReadString()
 		msg = EasyChat.ExtendedStringTrim(msg)
@@ -12,7 +25,7 @@ if SERVER then
 
 		local admins = {}
 		for _, p in ipairs(player.GetAll()) do
-			if p:IsAdmin() then
+			if IsECAdmin(ply) then
 				table.insert(admins, p)
 			end
 		end
@@ -66,7 +79,7 @@ if CLIENT then
 
 					local cur_y = 20
 					for _, ply in ipairs(player.GetAll()) do
-						if ply:IsAdmin() then
+						if IsECAdmin(ply) then
 							local mk = ec_markup.CachePlayer("AdminTab", ply, function()
 								return ec_markup.AdvancedParse(ply:RichNick(), {
 									default_font = "EasyChatFont",
@@ -98,7 +111,7 @@ if CLIENT then
 					old_Paint(self, w, h)
 					local cur_y = 20
 					for _, ply in ipairs(player.GetAll()) do
-						if ply:IsAdmin() then
+						if IsECAdmin(ply) then
 							local mk = ec_markup.CachePlayer("AdminTab", ply, function()
 								return ec_markup.AdvancedParse(ply:RichNick(), {
 									default_font = "EasyChatFont",
@@ -218,7 +231,7 @@ if CLIENT then
 		if tab == "Admin" then
 			admintab.NewMessages = 0
 			admintab.RichText:GotoTextEnd()
-			if not LocalPlayer():IsAdmin() then
+			if not IsECAdmin(LocalPlayer()) then
 				EasyChat.AddText(admintab.RichText, "You cannot see the content of this channel because you are not an admin")
 			end
 		end
@@ -234,7 +247,7 @@ if CLIENT then
 	hook.Add("ECOpened", "EasyChatModuleDMTab", function()
 		local tab_data = EasyChat.GetTab("Admin")
 		if tab_data and IsValid(tab_data.Tab) and IsValid(LocalPlayer()) then
-			tab_data.Tab:SetVisible(LocalPlayer():IsAdmin())
+			tab_data.Tab:SetVisible(IsECAdmin(LocalPlayer()))
 		end
 	end)
 end
