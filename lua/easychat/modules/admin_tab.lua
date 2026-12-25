@@ -25,7 +25,7 @@ if SERVER then
 
 		local admins = {}
 		for _, p in ipairs(player.GetAll()) do
-			if IsECAdmin(ply) then
+			if IsECAdmin(p) then
 				table.insert(admins, p)
 			end
 		end
@@ -202,9 +202,9 @@ if CLIENT then
 		local sender = net.ReadEntity()
 		local msg = net.ReadString()
 
-		if not IsValid(admintab) then return end
-		if not IsValid(sender) then return end
-		if EasyChat.IsBlockedPlayer(sender) then return end
+		if not IsValid(admintab) 
+			or not IsValid(sender)
+			or EasyChat.IsBlockedPlayer(sender) or not IsECAdmin(LocalPlayer()) then return end
 
 		EasyChat.AddText(admintab.RichText, sender, color_white, ": " .. msg)
 
